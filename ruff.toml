@@ -1,0 +1,6 @@
+target-version = "py311"  # Raspberry Pi OS Bookworm
+line-length = 120
+
+[lint]
+select = ["F", "E", "W", "I", "B", "S"]
+ignore = ["E501", "S101", "S311"]
