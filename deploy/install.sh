@@ -1,5 +1,5 @@
 #!/bin/sh
-# Provision a Pi as junction controller (E13, E21). Run as root:
+# Provision a Pi as the controller for one approach. Run as root:
 #   sudo sh deploy/install.sh
 # then edit /etc/flextraff/edge.json and /etc/flextraff/edge.env and
 #   sudo systemctl restart flextraff-edge
@@ -16,4 +16,6 @@ chown flextraff /etc/flextraff/edge.env
 cp deploy/flextraff-edge.service /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable flextraff-edge
-echo "Installed. Edit /etc/flextraff/edge.json and edge.env, then: systemctl restart flextraff-edge"
+# Every Pi of a junction must keep NTP time: the junction runs one wall-clock schedule
+timedatectl set-ntp true
+echo "Installed. Set junction_id and approach in /etc/flextraff/edge.json, the secrets in edge.env, then: systemctl restart flextraff-edge"

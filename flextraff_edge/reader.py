@@ -1,5 +1,5 @@
 """
-RFID reader connection and frame parsing (E3, E6, E20).
+RFID reader connection and frame parsing (one reader per Pi).
 
 Two parsers:
 
@@ -125,15 +125,27 @@ def accept(cfg: ReaderConfig, antenna: Optional[int], rssi: Optional[int]) -> bo
 
 
 class ReaderWorker(threading.Thread):
-    """Keeps one TCP connection to one reader alive and feeds tag reads to `on_tag`."""
+    """Keeps the TCP connection to this approach's reader alive and feeds tag reads to `on_tag`."""
 
-    def __init__(self, cfg: ReaderConfig, on_tag: Callable[[str], None], stop: threading.Event):
-        super().__init__(name=f"reader-lane{cfg.lane}", daemon=True)
+    def __init__(self, cfg: ReaderConfig, on_tag: Callable[[str], None], stop: threading.Event,
+                 clock: Callable[[], float] = time.monotonic):
+        super().__init__(name="reader", daemon=True)
         self.cfg = cfg
         self.on_tag = on_tag
         self.stop_event = stop
+        self.clock = clock
         self.connected = False
         self.last_data = 0.0
+        self._poll = bytes.fromhex(cfg.poll_command_hex) if cfg.poll_command_hex else b""
+
+    @property
+    def healthy(self) -> bool:
+        """Connected, and (when an idle timeout is set) still sending data."""
+        if not self.connected:
+            return False
+        if self.cfg.idle_timeout is None:
+            return True
+        return self.clock() - self.last_data <= self.cfg.idle_timeout
 
     def run(self) -> None:
         backoff = 1.0
@@ -141,16 +153,17 @@ class ReaderWorker(threading.Thread):
             try:
                 with socket.create_connection((self.cfg.host, self.cfg.port), timeout=5) as sock:
                     sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-                    sock.settimeout(1.0)
+                    sock.settimeout(min(1.0, self.cfg.poll_interval) if self._poll else 1.0)
                     self.connected = True
+                    self.last_data = self.clock()
                     backoff = 1.0
-                    logger.info("Reader lane %s connected to %s:%s", self.cfg.lane, self.cfg.host, self.cfg.port)
+                    logger.info("Reader connected to %s:%s", self.cfg.host, self.cfg.port)
                     self._pump(sock)
             except OSError as exc:
-                logger.warning("Reader lane %s: %s", self.cfg.lane, exc)
+                logger.warning("Reader %s:%s: %s", self.cfg.host, self.cfg.port, exc)
             finally:
                 if self.connected:
-                    logger.warning("Reader lane %s disconnected", self.cfg.lane)
+                    logger.warning("Reader disconnected")
                 self.connected = False
             # Exponential backoff, but wake immediately on shutdown
             self.stop_event.wait(backoff)
@@ -158,14 +171,21 @@ class ReaderWorker(threading.Thread):
 
     def _pump(self, sock: socket.socket) -> None:
         parser = make_parser(self.cfg)
+        next_poll = 0.0
         while not self.stop_event.is_set():
+            if self._poll and self.clock() >= next_poll:
+                sock.sendall(self._poll)  # command/answer readers report tags only when asked
+                next_poll = self.clock() + self.cfg.poll_interval
+            if self.cfg.idle_timeout is not None and self.clock() - self.last_data > 3 * self.cfg.idle_timeout:
+                logger.warning("Reader silent for %.0fs, reconnecting", self.clock() - self.last_data)
+                return
             try:
                 data = sock.recv(4096)
             except socket.timeout:
                 continue
             if not data:
-                return  # E3: peer closed the connection -> reconnect instead of spinning
-            self.last_data = time.monotonic()
+                return  # peer closed the connection -> reconnect instead of spinning
+            self.last_data = self.clock()
             for epc, antenna, rssi in parser.feed(data):
                 if accept(self.cfg, antenna, rssi):
                     self.on_tag(epc)

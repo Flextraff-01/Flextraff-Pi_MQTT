@@ -1,307 +1,332 @@
 """
-Signal phase controller (E2, E9, M3, M4, M13, M14, M15).
+Signal controller for one approach.
 
-The controller owns the junction's signal sequence:
+Every Pi of a junction runs the same cycle, which the backend schedules in
+wall-clock time: each Pi gets only its own slot (green from/to, yellow, then
+red until the next cycle). Because the slots of the four approaches never
+overlap and are separated by an all-red clearance, two approaches are never
+green together as long as the Pis' clocks agree. So:
 
-    for each approach N, S, E, W:  GREEN -> YELLOW -> ALL-RED
+* green is shown only inside a slot from a valid, signed plan, and only while
+  the system clock is NTP-synchronised;
+* without a plan for the current moment the approach shows RED, which can never
+  conflict with another approach;
+* a green always ends through yellow (at least MIN_YELLOW seconds), and red
+  lasts at least the all-red time before the next green;
+* a lamp fault or a read-back mismatch latches the approach to RED until a
+  technician restarts the service.
 
-Exactly one approach may be non-red at any moment. Every output change goes
-through ``ConflictMonitor``; if two approaches are ever commanded or read back
-as non-red, or the lamp monitor reports a fault, the controller drops into
-FLASH (all approaches flashing yellow) and stays there until a technician
-restarts it. A software monitor does not replace a hardware conflict monitor
-(a relay interlock that physically prevents conflicting greens); install both.
-
-Green times come from the newest valid cloud plan at the moment each green
-starts. With no valid plan the controller runs its local fixed-time plan, so
-the junction keeps working without the network.
+A software check on one Pi cannot see the other approaches' lamps. Install a
+hardware conflict monitor / relay interlock across the junction as well.
 """
 
-import json
 import logging
-import os
+import shutil
+import subprocess
 import threading
 import time
-from typing import Callable, Dict, List, Optional
+from typing import Callable, List, Optional
+
+from .protocol import MIN_YELLOW, Plan
 
 logger = logging.getLogger(__name__)
 
-RED, YELLOW, GREEN, FLASH_YELLOW = "RED", "YELLOW", "GREEN", "FLASH_YELLOW"
-LANE_NAMES = ["North", "South", "East", "West"]
+RED, YELLOW, GREEN = "RED", "YELLOW", "GREEN"
+TICK = 0.1
 
 
 # ── Output drivers ──────────────────────────────────────────────────────────
 
 
 class OutputDriver:
-    """Sets lamp states. `read_back` returns what the hardware actually shows."""
+    """Sets this approach's lamp. `read_back` returns what the hardware reports."""
 
-    def set_states(self, states: List[str]) -> None:
+    def set_state(self, state: str) -> None:
         raise NotImplementedError
 
-    def read_back(self) -> List[str]:
+    def read_back(self) -> str:
         raise NotImplementedError
 
     def lamp_fault(self) -> bool:
         return False
 
-    def flash(self, on: bool) -> None:
-        self.set_states([FLASH_YELLOW if on else RED] * 4)
-
 
 class LogDriver(OutputDriver):
-    """Bench/test driver: remembers and logs the commanded states."""
+    """Bench/test driver: remembers and logs the commanded state."""
 
-    def __init__(self) -> None:
-        self.states = [RED] * 4
+    def __init__(self, name: str = "approach") -> None:
+        self.name = name
+        self.state = RED
 
-    def set_states(self, states: List[str]) -> None:
-        if states != self.states:
-            logger.info("Signals: %s", " ".join(f"{n[0]}={s}" for n, s in zip(LANE_NAMES, states, strict=False)))
-        self.states = list(states)
+    def set_state(self, state: str) -> None:
+        if state != self.state:
+            logger.info("Signal %s: %s", self.name, state)
+        self.state = state
 
-    def read_back(self) -> List[str]:
-        return list(self.states)
+    def read_back(self) -> str:
+        return self.state
 
 
 class GpioDriver(OutputDriver):
-    """Drives one red/yellow/green relay per approach through gpiozero.
+    """Drives the red/yellow/green relays of one approach through gpiozero.
 
     Read-back uses the output pin state; wire lamp-current sensing to
-    `lamp_fault_pin` so a blown lamp or welded relay is detected (M14).
+    `lamp_fault_pin` so a blown lamp or welded relay is detected.
     """
 
-    def __init__(self, pins: Dict[str, "object"], lamp_fault_pin: Optional[int] = None) -> None:
+    def __init__(self, pins, lamp_fault_pin: Optional[int] = None) -> None:
         from gpiozero import DigitalInputDevice, DigitalOutputDevice  # only on the Pi
 
-        self.out = []
-        for lane in ("1", "2", "3", "4"):
-            p = pins[lane]
-            self.out.append({
-                RED: DigitalOutputDevice(p.red, initial_value=True),
-                YELLOW: DigitalOutputDevice(p.yellow, initial_value=False),
-                GREEN: DigitalOutputDevice(p.green, initial_value=False),
-            })
+        self.out = {
+            RED: DigitalOutputDevice(pins.red, initial_value=True),
+            YELLOW: DigitalOutputDevice(pins.yellow, initial_value=False),
+            GREEN: DigitalOutputDevice(pins.green, initial_value=False),
+        }
         self.fault_input = DigitalInputDevice(lamp_fault_pin) if lamp_fault_pin is not None else None
 
-    def set_states(self, states: List[str]) -> None:
-        # Turn things off before turning things on so no instant shows two greens
-        for lane, state in zip(self.out, states, strict=False):
-            for colour, dev in lane.items():
-                if colour != state and not (state == FLASH_YELLOW and colour == YELLOW):
-                    dev.off()
-        for lane, state in zip(self.out, states, strict=False):
-            lane[YELLOW if state == FLASH_YELLOW else state].on()
+    def set_state(self, state: str) -> None:
+        # Turn the new lamp on before the old one goes off, so the approach is never dark.
+        self.out[state].on()
+        for colour, dev in self.out.items():
+            if colour != state:
+                dev.off()
 
-    def read_back(self) -> List[str]:
-        states = []
-        for lane in self.out:
-            lit = [c for c, dev in lane.items() if dev.value]
-            states.append(lit[0] if len(lit) == 1 else ("DARK" if not lit else "MULTI"))
-        return states
+    def read_back(self) -> str:
+        lit = [c for c, dev in self.out.items() if dev.value]
+        return lit[0] if len(lit) == 1 else ("DARK" if not lit else "MULTI")
 
     def lamp_fault(self) -> bool:
         return bool(self.fault_input and self.fault_input.value)
 
 
-# ── Conflict monitor ────────────────────────────────────────────────────────
-
-
-class ConflictError(RuntimeError):
+class SignalFault(RuntimeError):
     pass
 
 
-class ConflictMonitor:
-    @staticmethod
-    def check(states: List[str]) -> None:
-        if any(s not in (RED, YELLOW, GREEN) for s in states):
-            raise ConflictError(f"invalid lamp state {states}")
-        if sum(1 for s in states if s != RED) > 1:
-            raise ConflictError(f"more than one approach not red: {states}")
+# ── Clock ───────────────────────────────────────────────────────────────────
+
+
+class ClockSync:
+    """Is the system clock NTP-synchronised? Asks systemd (timesyncd or chrony) every 30 s."""
+
+    def __init__(self, required: bool = True, interval: float = 30.0) -> None:
+        self.required = required
+        self.interval = interval
+        self._checked = -1e9
+        self._ok = not required
+        self._tool = shutil.which("timedatectl")
+
+    def ok(self) -> bool:
+        if not self.required:
+            return True
+        now = time.monotonic()
+        if now - self._checked >= self.interval:
+            self._checked = now
+            self._ok = self._query()
+        return self._ok
+
+    def _query(self) -> bool:
+        if not self._tool:
+            return False
+        try:
+            out = subprocess.run(  # noqa: S603 (fixed argv, no shell)
+                [self._tool, "show", "-p", "NTPSynchronized", "--value"],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return out.stdout.strip() == "yes"
 
 
 # ── Plans ───────────────────────────────────────────────────────────────────
 
 
-class PlanStore:
-    """Holds the newest accepted plan and the local fallback plan (persisted to disk)."""
+class PlanBook:
+    """Accepted plans for this approach (the running cycle and the next one)."""
 
-    def __init__(self, fallback_green: List[int], fallback_yellow: int, all_red: int, state_dir: str,
-                 clock: Callable[[], float] = time.monotonic) -> None:
-        self.clock = clock
-        self.all_red = all_red
+    def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._plan: Optional[dict] = None
-        self._received_at = 0.0
-        self._last_issued = 0.0
-        self._fresh = threading.Event()
-        self._path = os.path.join(state_dir, "fallback_plan.json")
-        self.fallback = {"green_times": list(fallback_green), "yellow_time": fallback_yellow}
-        self._load_fallback()
+        self._plans: List[Plan] = []
 
-    def _load_fallback(self) -> None:
-        try:
-            with open(self._path, encoding="utf-8") as fh:
-                saved = json.load(fh)
-            if len(saved["green_times"]) == 4 and all(5 <= g <= 180 for g in saved["green_times"]):
-                self.fallback = {"green_times": saved["green_times"], "yellow_time": int(saved["yellow_time"])}
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
-
-    def offer(self, plan: dict) -> bool:
-        """Accept a validated plan unless it is older than the one we already have."""
+    def offer(self, plan: Plan, now: float) -> bool:
         with self._lock:
-            if plan["issued_at"] < self._last_issued:
-                return False
-            self._plan = plan
-            self._last_issued = plan["issued_at"]
-            self._received_at = self.clock()  # monotonic: immune to NTP jumps (E14)
-            if plan.get("fallback") and plan["fallback"] != self.fallback:
-                self.fallback = plan["fallback"]
-                self._save_fallback()
-        self._fresh.set()
-        return True
+            self._plans = [p for p in self._plans if p.cycle_end > now]
+            for i, p in enumerate(self._plans):
+                if p.cycle_start == plan.cycle_start:
+                    # Same cycle re-sent (e.g. after a backend restart). It may only
+                    # change before the cycle starts, never under a running cycle.
+                    if plan == p:
+                        return False
+                    if now < p.cycle_start and plan.issued_at > p.issued_at:
+                        self._plans[i] = plan
+                        return True
+                    return False
+                if plan.cycle_start < p.cycle_end and p.cycle_start < plan.cycle_end:
+                    logger.warning("Rejected plan for cycle %.1f: overlaps accepted cycle %.1f",
+                                   plan.cycle_start, p.cycle_start)
+                    return False
+            self._plans.append(plan)
+            self._plans.sort(key=lambda p: p.cycle_start)
+            return True
 
-    def _save_fallback(self) -> None:
-        try:
-            os.makedirs(os.path.dirname(self._path), exist_ok=True)
-            tmp = self._path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(self.fallback, fh)
-            os.replace(tmp, self._path)
-        except OSError:
-            logger.warning("Could not persist fallback plan to %s", self._path)
-
-    def current(self) -> Optional[dict]:
+    def at(self, t: float) -> Optional[Plan]:
         with self._lock:
-            if self._plan and self.clock() - self._received_at < self._plan["ttl"]:
-                return self._plan
-            return None
+            for p in self._plans:
+                if p.cycle_start <= t < p.cycle_end:
+                    return p
+        return None
 
-    def expect_fresh(self) -> None:
-        self._fresh.clear()
+    def upcoming(self, t: float) -> List[Plan]:
+        with self._lock:
+            return [p for p in self._plans if p.cycle_end > t]
 
-    def wait_fresh(self, timeout: float) -> bool:
-        return self._fresh.wait(timeout)
+
+def scheduled_state(plan: Optional[Plan], t: float) -> str:
+    if plan is None:
+        return RED
+    if plan.green_on <= t < plan.yellow_on:
+        return GREEN
+    if plan.yellow_on <= t < plan.red_on:
+        return YELLOW
+    return RED
 
 
 # ── Controller ──────────────────────────────────────────────────────────────
 
 
-class PhaseController(threading.Thread):
+class SignalController(threading.Thread):
     def __init__(
         self,
         driver: OutputDriver,
-        plans: PlanStore,
-        on_phase_change: Callable[[], bool],
+        plans: PlanBook,
+        clock_sync: ClockSync,
+        send_count: Callable[[Optional[float]], bool],
         stop: threading.Event,
-        plan_wait: float = 1.5,
+        bootstrap_interval: float = 5.0,
+        wall: Callable[[], float] = time.time,
         sleep: Optional[Callable[[float], bool]] = None,
-        clock: Callable[[], float] = time.monotonic,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
-        super().__init__(name="phase-controller", daemon=True)
+        super().__init__(name="signal-controller", daemon=True)
         self.driver = driver
         self.plans = plans
-        self.on_phase_change = on_phase_change  # sends a plan request; returns False if offline
+        self.clock_sync = clock_sync
+        self.send_count = send_count          # (next_cycle_start or None) -> published?
         self.stop_event = stop
-        self.plan_wait = plan_wait
-        self._sleep = sleep or stop.wait     # returns True when stopping
-        self.clock = clock
+        self.bootstrap_interval = bootstrap_interval
+        self.wall = wall
+        self._sleep = sleep or stop.wait      # returns True when stopping
+        self.monotonic = monotonic
+        self.pause: Callable[[float], None] = time.sleep  # blocking wait used only on shutdown
         self.state = "STARTING"
+        self.signal = RED
         self.fault: Optional[str] = None
-        self.cycles = 0
-        self.last_tick = self.clock()
+        self.cycle_start: Optional[float] = None
+        self.last_tick = monotonic()
+        self._since = monotonic()             # when the current signal started
+        self._min_red = 0.0
+        self._counted: set = set()
+        self._last_bootstrap = -1e9
 
     # Every output goes through here
-    def _apply(self, states: List[str]) -> None:
-        ConflictMonitor.check(states)
+    def _show(self, state: str) -> None:
         if self.driver.lamp_fault():
-            raise ConflictError("lamp fault reported by the lamp monitor")
-        self.driver.set_states(states)
+            raise SignalFault("lamp fault reported by the lamp monitor")
+        if state != self.signal:
+            self.driver.set_state(state)
+            self.signal = state
+            self._since = self.monotonic()
         actual = self.driver.read_back()
-        if actual != states:
-            raise ConflictError(f"read-back {actual} differs from commanded {states}")
-        self.last_tick = self.clock()
+        if actual != state:
+            raise SignalFault(f"read-back {actual} differs from commanded {state}")
 
-    def _hold(self, seconds: float) -> bool:
-        """Wait `seconds`, re-checking the lamp monitor every 0.5 s. True = stop requested."""
-        end = self.clock() + seconds
-        while True:
-            remaining = end - self.clock()
-            if remaining <= 0:
-                return False
-            if self._sleep(min(0.5, remaining)):
-                return True
-            if self.driver.lamp_fault():
-                raise ConflictError("lamp fault reported by the lamp monitor")
-            self.last_tick = self.clock()
+    def _next_signal(self, wanted: str) -> str:
+        """Apply the transition rules: GREEN -> YELLOW (>= MIN_YELLOW) -> RED (>= all-red) -> GREEN."""
+        held = self.monotonic() - self._since
+        if self.signal == GREEN:
+            return GREEN if wanted == GREEN else YELLOW
+        if self.signal == YELLOW:
+            if wanted == YELLOW or held < MIN_YELLOW:
+                return YELLOW
+            return RED
+        # RED: never jump to yellow; green only after the clearance time
+        if wanted == GREEN and held >= self._min_red:
+            return GREEN
+        return RED
+
+    def tick(self) -> None:
+        now = self.wall()
+        plan = self.plans.at(now)
+        synced = self.clock_sync.ok()
+        if self.fault:
+            wanted = RED
+        elif not synced:
+            wanted, self.state = RED, "CLOCK_UNSYNCED"
+        elif plan is None:
+            wanted, self.state = RED, "NO_PLAN"
+        else:
+            wanted, self.state = scheduled_state(plan, now), "RUNNING"
+        if plan is not None:
+            self._min_red = plan.all_red_time
+            self.cycle_start = plan.cycle_start
+        self._show(RED if self.fault else self._next_signal(wanted))
+        self._report_counts(now)
+        self.last_tick = self.monotonic()
+
+    def _report_counts(self, now: float) -> None:
+        """Send this approach's count once per cycle at the agreed moment; ask for a schedule if we have none."""
+        upcoming = self.plans.upcoming(now)
+        for p in upcoming:
+            if p.cycle_start not in self._counted and p.count_time <= now < p.cycle_end:
+                self._counted.add(p.cycle_start)
+                self.send_count(p.cycle_end)
+        self._counted = {c for c in self._counted if any(p.cycle_start == c for p in upcoming)}
+        if not upcoming and now - self._last_bootstrap >= self.bootstrap_interval:
+            self._last_bootstrap = now
+            self.send_count(None)
 
     def run(self) -> None:
         try:
-            self._apply([RED] * 4)
-            self._run_cycles()
-        except ConflictError as exc:
-            self._enter_flash(str(exc))
-        except Exception as exc:  # any bug must fail safe, not leave lamps in an unknown state
+            try:
+                self._show(RED)
+            except SignalFault as exc:
+                self._latch_fault(str(exc))
+            self._since = self.monotonic()
+            while True:
+                try:
+                    self.tick()
+                except SignalFault as exc:
+                    self._latch_fault(str(exc))
+                if self._sleep(TICK):
+                    break
+        except Exception as exc:  # any bug must fail safe, not leave the lamp in an unknown state
             logger.exception("Controller crashed")
-            self._enter_flash(f"controller error: {exc}")
-
-    def _run_cycles(self) -> None:
-        while not self.stop_event.is_set():
-            for lane in range(4):
-                plan = self.plans.current()
-                if plan:
-                    greens, yellow, all_red = plan["green_times"], plan["yellow_time"], plan["all_red_time"]
-                    self.state = "RUNNING"
-                else:
-                    fb = self.plans.fallback
-                    greens, yellow, all_red = fb["green_times"], fb["yellow_time"], self.plans.all_red
-                    self.state = "FALLBACK"
-
-                states = [RED] * 4
-                states[lane] = GREEN
-                self._apply(states)
-                if self._hold(greens[lane]):
-                    break
-                states[lane] = YELLOW
-                self._apply(states)
-                if self._hold(yellow):
-                    break
-                self._apply([RED] * 4)
-
-                # Ask for the next plan during all-red; use it if it arrives in time (M15, E8)
-                self.plans.expect_fresh()
-                online = self.on_phase_change()
-                started = self.clock()
-                if self._hold(all_red):
-                    break
-                remaining = self.plan_wait - (self.clock() - started)
-                if online and remaining > 0:
-                    self.plans.wait_fresh(remaining)
-            else:
-                self.cycles += 1
-                continue
-            break
+            self._latch_fault(f"controller error: {exc}")
+            while not self._sleep(TICK):
+                self.last_tick = self.monotonic()
         self._safe_stop()
 
-    def _safe_stop(self) -> None:
-        self.state = "STOPPED"
-        try:
-            self.driver.set_states([RED] * 4)
-        except Exception:
-            logger.exception("Could not set all-red on shutdown")
-
-    def _enter_flash(self, reason: str) -> None:
+    def _latch_fault(self, reason: str) -> None:
+        if not self.fault:
+            logger.critical("SIGNAL FAULT on this approach, holding RED until restart: %s", reason)
         self.fault = reason
-        self.state = "FLASH"
-        logger.critical("SIGNAL FAULT, entering flash mode: %s", reason)
-        on = True
-        while not self.stop_event.is_set():
-            try:
-                self.driver.flash(on)
-            except Exception:
-                logger.exception("Flash output failed")
-            on = not on
-            self.last_tick = self.clock()
-            if self._sleep(0.5):
-                break
+        self.state = "FAULT"
+        try:
+            self.driver.set_state(RED)
+            self.signal = RED
+        except Exception:
+            logger.exception("Could not set RED after fault")
+        self.last_tick = self.monotonic()
+
+    def _safe_stop(self) -> None:
+        """On shutdown end a green through yellow, then hold red."""
+        try:
+            if self.signal == GREEN:
+                self.driver.set_state(YELLOW)
+                self.pause(MIN_YELLOW)
+            self.driver.set_state(RED)
+            self.signal = RED
+        except Exception:
+            logger.exception("Could not set RED on shutdown")
+        if not self.fault:
+            self.state = "STOPPED"
