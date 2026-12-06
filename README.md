@@ -1,41 +1,46 @@
-# FlexTraff junction edge controller
+# FlexTraff edge controller (one Pi per approach)
 
-Runs on the Raspberry Pi at a junction. It reads one UHF RFID reader per
-approach, drives the signal lamps, and asks the FlexTraff backend for adaptive
-green times over MQTT.
+Runs on the Raspberry Pi of one approach of a junction. Each Pi has its own
+UHF RFID reader and the red/yellow/green lamps of its own approach. It sends
+its own queue count to the FlexTraff backend over MQTT and receives its own
+green time, as a slot in the junction's cycle.
 
-The Pi **owns the signal sequence**. The cloud only advises green times; when
-no fresh, correctly signed plan is available the Pi runs its local fixed-time
-plan, so the junction keeps working with no network.
-
-## What it does
+## How a cycle works
 
 ```
-for each approach North, South, East, West:
-    GREEN  (seconds from the newest valid plan, else the local fallback plan)
-    YELLOW
-    ALL-RED  -> sends a plan request with the current queue per approach
+approaches run in order North(1) -> South(2) -> East(3) -> West(4)
+
+each approach:  GREEN (its own green time) -> YELLOW -> ALL-RED
+
+when West's yellow starts, every Pi sends its queue count
+the backend combines the four counts and sends each Pi its slot in the next cycle
 ```
 
-* **Phase controller** (`controller.py`): one approach non-red at a time,
-  enforced by a software conflict monitor that checks every command and reads
-  the outputs back. A conflict, a read-back mismatch, a lamp fault input or any
-  software error puts the junction into **flash** (all approaches flashing
-  yellow) until a technician restarts the service. Install a hardware conflict
-  monitor / relay interlock as well; software alone is not a safety case.
-* **Queue counting** (`presence.py`): a tag counts as queued on an approach
-  from its first read until it has not been read for `presence_timeout`
-  seconds. Waiting vehicles are counted every phase; vehicles driving through
-  on green drop out. Raw EPCs are replaced by a keyed hash and never logged.
-* **Readers** (`reader.py`): reconnect with backoff, treat a closed socket as a
-  disconnect, parse framed R2000 replies with checksum, antenna and RSSI so each
-  approach accepts only its own antennas and nearby tags. A raw byte-scan mode
-  exists for readers that stream bare EPCs; check the reader datasheet first.
-* **Cloud link** (`link.py`): MQTT over TLS with per-device credentials, fixed
-  client id, retained signed heartbeat with Last Will, HMAC-signed requests,
-  and plan validation (signature, junction, bounds, expiry, ordering).
-* **systemd**: `Type=notify` with `WatchdogSec`; the watchdog is fed only while
-  the phase controller is ticking.
+The backend schedules each cycle in wall-clock time, so every Pi of the
+junction follows the same timetable and the slots never overlap.
+
+* **Signal controller** (`controller.py`): shows green only inside the slot of
+  a valid signed plan and only while the system clock is NTP-synchronised.
+  With no plan for the current moment the approach shows **red**, which never
+  conflicts with another approach. Green always ends through yellow (≥ 3 s),
+  and red lasts at least the all-red time before the next green, including
+  after a reboot. A lamp fault input or a read-back mismatch latches the
+  approach to red until a technician restarts the service.
+* **Queue counting** (`presence.py`): a tag counts as queued from its first
+  read until it has not been read for `presence_timeout` seconds. Raw EPCs are
+  replaced by a keyed hash and never logged.
+* **Reader** (`reader.py`): reconnects with backoff, parses framed R2000
+  replies (checksum, antenna, RSSI) or raw EPC streams. For readers that only
+  report tags when asked, set `poll_command_hex`; set `idle_timeout` so a
+  silent reader is reported as down (`count: null`) instead of as an empty
+  approach.
+* **Cloud link** (`link.py`): MQTT over TLS with per-Pi credentials, fixed
+  client id `pi-j<junction>-a<approach>`, retained signed status with Last
+  Will (sent every 30 s and on every state change), signed counts, and plan
+  validation (signature, junction, approach, timing, clock skew, expiry,
+  overlap).
+* **systemd**: `Type=notify` with `WatchdogSec`, started after
+  `time-sync.target`; the watchdog is fed only while the controller is ticking.
 
 Protocol: [docs/MQTT_PROTOCOL.md](docs/MQTT_PROTOCOL.md) (identical copy in the
 backend repository).
@@ -45,14 +50,24 @@ backend repository).
 ```bash
 git clone <this repo> && cd Flextraff-Pi_MQTT-manan
 sudo sh deploy/install.sh
-sudo nano /etc/flextraff/edge.json     # junction id, readers, GPIO pins, broker
+sudo nano /etc/flextraff/edge.json     # junction_id, approach (1-4), reader, GPIO pins, broker
 sudo nano /etc/flextraff/edge.env      # MQTT password and signing key
 sudo systemctl restart flextraff-edge
 journalctl -u flextraff-edge -f
 ```
 
-All options are in `deploy/edge.example.json`. Set `"driver": "log"` to bench
-test without lamps: the commanded signal states are written to the log.
+Repeat on each of the four Pis with `approach` 1, 2, 3 and 4. All options are
+in `deploy/edge.example.json`. Set `"driver": "log"` to bench test without
+lamps: the commanded signal is written to the log.
+
+Check the clock on every Pi before connecting lamps:
+
+```bash
+timedatectl show -p NTPSynchronized --value   # must print "yes"
+```
+
+To try a whole junction without hardware, run the backend's
+`scripts/edge_simulator.py`, which plays the four Pis.
 
 ## Development
 
@@ -65,11 +80,16 @@ ruff check .
 
 ## Limitations
 
+* The junction depends on the backend for its schedule. If the internet or the
+  backend is down, every approach ends up red once its last plan runs out.
+  Keep the existing signal controller in place, or add a junction-local
+  fallback, before the Pis switch lamps on their own.
+* Four separate Pis cannot see each other's lamps. Install a hardware conflict
+  monitor / relay interlock across the junction.
 * RFID only sees FASTag-equipped vehicles; two-wheelers, autos and untagged
   vehicles need another sensor.
 * Lane attribution depends on antenna placement and the RSSI threshold; tune
   `antennas` and `min_rssi` per site.
-* Four approaches, one phase each. No protected turns, pedestrian phases or
-  emergency pre-emption.
+* No emergency-vehicle pre-emption, pedestrian phases or protected turns yet.
 * No over-the-air update mechanism; update with `git pull` and
   `deploy/install.sh`.

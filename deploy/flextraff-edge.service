@@ -1,7 +1,7 @@
 [Unit]
 Description=FlexTraff junction edge controller
-Wants=network-online.target
-After=network-online.target
+Wants=network-online.target time-sync.target
+After=network-online.target time-sync.target
 
 [Service]
 Type=notify
@@ -12,9 +12,8 @@ EnvironmentFile=/etc/flextraff/edge.env
 ExecStart=/opt/flextraff-edge/.venv/bin/python -m flextraff_edge
 Restart=always
 RestartSec=2
-# The service pings the watchdog only while the signal controller is ticking (E18)
+# The service pings the watchdog only while the signal controller is ticking
 WatchdogSec=15
-StateDirectory=flextraff
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true

@@ -1,32 +1,29 @@
 {
   "junction_id": 1,
-  "device_id": "pi-j1",
+  "approach": 1,
+  "device_id": "pi-j1-a1",
   "env": "production",
   "broker": "mqtt.example.flextraff.in",
   "port": 8883,
   "tls": true,
   "ca_file": null,
-  "username": "pi-j1",
-  "readers": [
-    {"lane": 1, "host": "192.168.1.116", "port": 6000, "protocol": "r2000", "antennas": [1], "min_rssi": 40},
-    {"lane": 2, "host": "192.168.1.117", "port": 6000, "protocol": "r2000", "antennas": [1], "min_rssi": 40},
-    {"lane": 3, "host": "192.168.1.118", "port": 6000, "protocol": "r2000", "antennas": [1], "min_rssi": 40},
-    {"lane": 4, "host": "192.168.1.119", "port": 6000, "protocol": "r2000", "antennas": [1], "min_rssi": 40}
-  ],
-  "all_red_seconds": 2,
-  "fallback_green": [25, 25, 25, 25],
-  "fallback_yellow": 5,
-  "plan_wait_seconds": 1.5,
+  "username": "pi-j1-a1",
+  "reader": {
+    "host": "192.168.1.116",
+    "port": 6000,
+    "protocol": "r2000",
+    "antennas": [1],
+    "min_rssi": 40,
+    "poll_command_hex": "",
+    "poll_interval": 0.5,
+    "idle_timeout": null
+  },
   "presence_timeout": 8.0,
   "heartbeat_seconds": 30,
+  "bootstrap_interval": 5.0,
   "driver": "gpio",
-  "pins": {
-    "1": {"red": 5,  "yellow": 6,  "green": 13},
-    "2": {"red": 19, "yellow": 26, "green": 21},
-    "3": {"red": 20, "yellow": 16, "green": 12},
-    "4": {"red": 7,  "yellow": 8,  "green": 25}
-  },
+  "pins": {"red": 5, "yellow": 6, "green": 13},
   "lamp_fault_pin": 24,
-  "state_dir": "/var/lib/flextraff",
+  "require_clock_sync": true,
   "log_level": "INFO"
 }

@@ -1,14 +1,16 @@
 """
-Queue presence per approach (E5, E10, E19, C10).
+Queue presence on this Pi's approach.
 
-A tag is "present" on an approach from its first read until it has not been
-read for `timeout` seconds. The count reported to the cloud is the number of
-present tags: a standing queue keeps being counted every phase, a vehicle that
-drives through on green disappears after `timeout`, and memory is bounded
-because absent tags are pruned.
+A tag is "present" from its first read until it has not been read for
+`timeout` seconds. The count reported to the cloud is the number of present
+tags: a standing queue keeps being counted every cycle, a vehicle that drives
+through on green disappears after `timeout`, and memory is bounded because
+absent tags are pruned.
 
 Raw EPCs never leave the reader thread: they are replaced by a keyed hash
-truncated to 16 hex characters, which is also what the logs show.
+truncated to 16 hex characters, which is also what the logs show. The hash
+key is derived from the signing key, so the signing key itself is used only
+for message signatures.
 """
 
 import hashlib
@@ -19,7 +21,8 @@ from typing import Callable, Dict
 
 
 def tag_hash(epc: str, key: str) -> str:
-    return hmac.new(key.encode(), epc.upper().encode(), hashlib.sha256).hexdigest()[:16]
+    derived = hmac.new(key.encode(), b"flextraff-tag-hash-v1", hashlib.sha256).digest()
+    return hmac.new(derived, epc.upper().encode(), hashlib.sha256).hexdigest()[:16]
 
 
 class ApproachPresence:

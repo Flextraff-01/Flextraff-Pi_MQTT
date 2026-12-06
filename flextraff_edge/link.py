@@ -1,14 +1,15 @@
 """
-MQTT link to the cloud (E4, E8, E11, E12, E18, M8).
+MQTT link from this Pi to the cloud (protocol v2).
 
 * paho-mqtt 2.x API (CallbackAPIVersion.VERSION2), pinned in requirements.txt.
-* connect_async + loop_start: the Pi boots and runs its signals even when the
-  network or broker is down, and reconnects on its own.
-* Fixed client id per device and a persistent session.
-* Retained, signed status with a Last Will so the backend sees the Pi go
-  offline; a heartbeat every `heartbeat_seconds`.
-* Plans are accepted only when signed with this junction's key, for this
-  junction, unexpired and not older than the last accepted plan.
+* connect_async + loop_start: the Pi boots even when the network or broker is
+  down, and reconnects on its own.
+* Fixed client id per device (pi-j<junction>-a<approach>) and a persistent session.
+* Publishes only this approach's count and status; subscribes only to this
+  approach's plan topic.
+* Retained, signed status with a Last Will so the backend sees the Pi go offline.
+* Plans are accepted only when signed, for this junction and approach,
+  consistent, not stale and not overlapping a cycle already accepted.
 """
 
 import json
@@ -17,21 +18,23 @@ import ssl
 import threading
 import time
 import uuid
-from typing import Callable, List, Optional
+from typing import Callable, Optional
 
 import paho.mqtt.client as mqtt
 
 from . import protocol
 from .config import EdgeConfig
-from .controller import PlanStore
+from .controller import PlanBook
 
 logger = logging.getLogger(__name__)
 
 
 class CloudLink:
-    def __init__(self, cfg: EdgeConfig, plans: PlanStore, status: Callable[[], dict]) -> None:
+    def __init__(self, cfg: EdgeConfig, plans: PlanBook, count: Callable[[], Optional[int]],
+                 status: Callable[[], dict]) -> None:
         self.cfg = cfg
         self.plans = plans
+        self.count = count        # this approach's queue now, None if the reader is down
         self.status = status
         self.seq = 0
         self._lock = threading.Lock()
@@ -45,17 +48,18 @@ class CloudLink:
         if cfg.tls:
             self.client.tls_set(ca_certs=cfg.ca_file, tls_version=ssl.PROTOCOL_TLS_CLIENT)
         self.client.reconnect_delay_set(min_delay=1, max_delay=60)
-        will = protocol.sign({
-            "v": 1, "junction_id": cfg.junction_id, "device_id": cfg.device_id, "online": False,
-            "ts": time.time(), "state": "STOPPED",
-        }, cfg.signing_key)
+        will = protocol.sign(self._identity(online=False, state="STOPPED"), cfg.signing_key)
         self.client.will_set(self._topic("status"), json.dumps(will), qos=1, retain=True)
         self.client.on_connect = self._on_connect
         self.client.on_disconnect = self._on_disconnect
         self.client.on_message = self._on_message
 
     def _topic(self, kind: str) -> str:
-        return protocol.topic(self.prefix, self.cfg.junction_id, kind)
+        return protocol.topic(self.prefix, self.cfg.junction_id, self.cfg.approach, kind)
+
+    def _identity(self, **extra) -> dict:
+        return {"v": protocol.PROTOCOL_VERSION, "junction_id": self.cfg.junction_id,
+                "approach": self.cfg.approach, "device_id": self.cfg.device_id, "ts": time.time(), **extra}
 
     # ── lifecycle ────────────────────────────────────────────────────────────
 
@@ -67,8 +71,11 @@ class CloudLink:
 
     def stop(self) -> None:
         try:
-            self.publish_status(online=False)
+            if self.connected:
+                self.publish_status(online=False).wait_for_publish(timeout=2)
             self.client.disconnect()
+        except (RuntimeError, ValueError):
+            pass
         finally:
             self.client.loop_stop()
 
@@ -90,39 +97,48 @@ class CloudLink:
         logger.warning("MQTT disconnected: %s", reason_code)
 
     def _on_message(self, client, userdata, msg) -> None:
+        if not msg.payload:
+            return  # retained plan cleared
         try:
-            message = json.loads(msg.payload.decode("utf-8")) if msg.payload else None
+            message = json.loads(msg.payload.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             logger.warning("Ignoring malformed plan message")
             return
-        plan = protocol.validate_plan(message, self.cfg.junction_id, self.cfg.signing_key) if message else None
+        self.accept_plan(message, time.time())
+
+    def accept_plan(self, message: object, now: float) -> bool:
+        plan = protocol.validate_plan(message, self.cfg.junction_id, self.cfg.approach, self.cfg.signing_key, now)
         if plan is None:
-            logger.warning("Ignoring plan that failed validation (signature, junction, bounds or expiry)")
-            return
-        if self.plans.offer(plan):
-            logger.info("Plan accepted: mode=%s green=%s yellow=%s", plan["mode"], plan["green_times"],
-                        plan["yellow_time"])
+            logger.warning("Ignoring plan that failed validation (signature, approach, timing, clock or expiry)")
+            return False
+        if not self.plans.offer(plan, now):
+            return False
+        logger.info("Plan accepted: cycle %.1f (%s) green %ss from +%.0fs, yellow %ss",
+                    plan.cycle_start, plan.mode, plan.green_time, plan.green_start, plan.yellow_time)
+        return True
 
     # ── outbound ─────────────────────────────────────────────────────────────
 
-    def request_plan(self, lane_counts: List[Optional[int]]) -> bool:
-        """Publish a plan request. Returns False if offline so the caller does not wait (E8)."""
+    def send_count(self, next_cycle_start: Optional[float]) -> bool:
+        """Publish this approach's queue for the next cycle (None = this Pi has no schedule yet)."""
         if not self.connected:
             return False
         with self._lock:
             self.seq += 1
             seq = self.seq
-        message = protocol.sign({
-            "v": 1, "junction_id": self.cfg.junction_id, "device_id": self.cfg.device_id,
-            "request_id": uuid.uuid4().hex, "seq": seq, "ts": time.time(), "lane_counts": lane_counts,
-        }, self.cfg.signing_key)
-        info = self.client.publish(self._topic("request"), json.dumps(message), qos=1)
+        count = self.count()
+        message = protocol.count_request(
+            junction_id=self.cfg.junction_id, approach=self.cfg.approach, device_id=self.cfg.device_id,
+            request_id=uuid.uuid4().hex, seq=seq, ts=time.time(), count=count,
+            next_cycle_start=next_cycle_start, key=self.cfg.signing_key,
+        )
+        info = self.client.publish(self._topic("count"), json.dumps(message), qos=1)
+        logger.info("Count sent: %s for cycle %s", count, next_cycle_start if next_cycle_start else "(new)")
         return info.rc == mqtt.MQTT_ERR_SUCCESS
 
-    def publish_status(self, online: bool = True) -> None:
-        body = {"v": 1, "junction_id": self.cfg.junction_id, "device_id": self.cfg.device_id,
-                "online": online, "ts": time.time(), "firmware": self.cfg.firmware, **self.status()}
+    def publish_status(self, online: bool = True) -> mqtt.MQTTMessageInfo:
+        body = self._identity(online=online, firmware=self.cfg.firmware, **self.status())
         if not online:
             body["state"] = "STOPPED"
-        self.client.publish(self._topic("status"), json.dumps(protocol.sign(body, self.cfg.signing_key)),
-                            qos=1, retain=True)
+        return self.client.publish(self._topic("status"), json.dumps(protocol.sign(body, self.cfg.signing_key)),
+                                   qos=1, retain=True)

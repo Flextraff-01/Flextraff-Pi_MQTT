@@ -1,6 +1,6 @@
 """
-Edge service entry point: wires readers, presence counters, the phase
-controller and the cloud link, then supervises them (E15, E16, E17, E18).
+Edge service entry point for one approach: wires the reader, the presence
+counter, the signal controller and the cloud link, then supervises them.
 
 Run with `python -m flextraff_edge` (systemd: deploy/flextraff-edge.service).
 """
@@ -12,10 +12,10 @@ import socket
 import sys
 import threading
 import time
-from typing import List, Optional
+from typing import Optional
 
 from . import config as config_mod
-from .controller import GpioDriver, LogDriver, PhaseController, PlanStore
+from .controller import ClockSync, GpioDriver, LogDriver, PlanBook, SignalController
 from .link import CloudLink
 from .presence import ApproachPresence, tag_hash
 from .reader import ReaderWorker
@@ -25,7 +25,7 @@ STARTED = time.monotonic()
 
 
 def setup_logging(level: str) -> None:
-    """Plain lines without emojis; journald adds timestamps and the unit name."""
+    """Plain lines; journald adds timestamps and the unit name."""
     handler = logging.StreamHandler(sys.stdout)
     handler.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
     root = logging.getLogger()
@@ -36,7 +36,7 @@ def setup_logging(level: str) -> None:
 def sd_notify(message: str) -> None:
     """Minimal systemd notify (READY=1, WATCHDOG=1) without extra dependencies."""
     address = os.environ.get("NOTIFY_SOCKET")
-    if not address:
+    if not address or not hasattr(socket, "AF_UNIX"):
         return
     if address.startswith("@"):
         address = "\0" + address[1:]
@@ -52,67 +52,64 @@ class EdgeService:
     def __init__(self, cfg: config_mod.EdgeConfig) -> None:
         self.cfg = cfg
         self.stop = threading.Event()
-        self.presence = {lane: ApproachPresence(cfg.presence_timeout) for lane in (1, 2, 3, 4)}
-        self.readers = [ReaderWorker(r, self._tag_handler(r.lane), self.stop) for r in cfg.readers]
-        self.plans = PlanStore(cfg.fallback_green, cfg.fallback_yellow, cfg.all_red_seconds, cfg.state_dir)
-        driver = GpioDriver(cfg.pins, cfg.lamp_fault_pin) if cfg.driver == "gpio" else LogDriver()
-        self.link = CloudLink(cfg, self.plans, self.status)
-        self.controller = PhaseController(
-            driver, self.plans, on_phase_change=self.request_plan, stop=self.stop, plan_wait=cfg.plan_wait_seconds,
+        self.presence = ApproachPresence(cfg.presence_timeout)
+        self.reader = ReaderWorker(cfg.reader, self._on_tag, self.stop)
+        self.plans = PlanBook()
+        self.clock_sync = ClockSync(required=cfg.require_clock_sync)
+        driver = GpioDriver(cfg.pins, cfg.lamp_fault_pin) if cfg.driver == "gpio" else LogDriver(cfg.approach_name)
+        self.link = CloudLink(cfg, self.plans, self.count, self.status)
+        self.controller = SignalController(
+            driver, self.plans, self.clock_sync, self.link.send_count, self.stop,
+            bootstrap_interval=cfg.bootstrap_interval,
         )
 
-    def _tag_handler(self, lane: int):
-        def handle(epc: str) -> None:
-            tag = tag_hash(epc, self.cfg.signing_key)  # raw EPC never stored or logged (E19)
-            if self.presence[lane].saw(tag):
-                logger.debug("lane %s new tag %s", lane, tag)
-        return handle
+    def _on_tag(self, epc: str) -> None:
+        tag = tag_hash(epc, self.cfg.signing_key)  # raw EPC never stored or logged
+        if self.presence.saw(tag):
+            logger.debug("new tag %s", tag)
 
-    def lane_counts(self) -> List[Optional[int]]:
-        """Queue snapshot per approach; None where no connected reader covers it (E1: no fake lanes)."""
-        counts: List[Optional[int]] = []
-        for lane in (1, 2, 3, 4):
-            workers = [w for w in self.readers if w.cfg.lane == lane]
-            counts.append(self.presence[lane].count() if any(w.connected for w in workers) else None)
-        return counts
-
-    def request_plan(self) -> bool:
-        return self.link.request_plan(self.lane_counts())
+    def count(self) -> Optional[int]:
+        """Queue on this approach; None when the reader is down (the backend then uses the static green)."""
+        return self.presence.count() if self.reader.healthy else None
 
     def status(self) -> dict:
+        fault = self.controller.fault or ""
         return {
             "state": self.controller.state,
-            "readers": [{"lane": w.cfg.lane, "connected": w.connected} for w in self.readers],
-            "lamp_fault": bool(self.controller.fault and "lamp" in self.controller.fault),
-            "conflict": bool(self.controller.fault and "lamp" not in self.controller.fault),
+            "signal": self.controller.signal,
+            "reader_connected": self.reader.healthy,
+            "clock_synced": self.clock_sync.ok(),
+            "lamp_fault": "lamp" in fault,
+            "fault": fault or None,
+            "cycle_start": self.controller.cycle_start,
             "uptime_s": round(time.monotonic() - STARTED, 1),
         }
 
     def run(self) -> int:
-        signal.signal(signal.SIGTERM, lambda *_: self.stop.set())  # E17: just set a flag
+        signal.signal(signal.SIGTERM, lambda *_: self.stop.set())  # just set a flag
         signal.signal(signal.SIGINT, lambda *_: self.stop.set())
 
-        self.controller.start()  # signals first: they must run even with no network
-        for worker in self.readers:
-            worker.start()
+        self.controller.start()  # lamp first: it holds RED with no network
+        self.reader.start()
         self.link.start()
         sd_notify("READY=1")
 
         next_beat = 0.0
+        last_reported = None
         while not self.stop.wait(1.0):
             now = time.monotonic()
             # Feed the systemd watchdog only while the controller is alive and ticking
             if self.controller.is_alive() and now - self.controller.last_tick < 5:
                 sd_notify("WATCHDOG=1")
-            if now >= next_beat:
+            state = (self.controller.state, self.reader.healthy, bool(self.controller.fault))
+            if self.link.connected and (now >= next_beat or state != last_reported):
                 next_beat = now + self.cfg.heartbeat_seconds
-                if self.link.connected:
-                    self.link.publish_status(online=True)
+                last_reported = state
+                self.link.publish_status(online=True)
 
         logger.info("Shutting down")
         self.controller.join(timeout=10)
-        for worker in self.readers:
-            worker.join(timeout=5)
+        self.reader.join(timeout=5)
         self.link.stop()
         sd_notify("STOPPING=1")
         return 0
@@ -121,7 +118,8 @@ class EdgeService:
 def main() -> int:
     cfg = config_mod.load()
     setup_logging(cfg.log_level)
-    logger.info("FlexTraff edge %s for junction %s (%s)", cfg.firmware, cfg.junction_id, cfg.topic_prefix)
+    logger.info("FlexTraff edge %s: junction %s, approach %s (%s), %s", cfg.firmware, cfg.junction_id,
+                cfg.approach, cfg.approach_name, cfg.topic_prefix)
     return EdgeService(cfg).run()
 
 
